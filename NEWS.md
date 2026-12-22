@@ -191,6 +191,40 @@
   method, the `plot_stniche()` plot types and worked Visium and CosMx examples are in
   the vignette: `vignette("vignette_stniche", package = "spatialGE")`.
 
+* **`STqc_spotsweeper()` for spatially-aware spot quality control.** Fixed global
+  thresholds on library size or detected genes (as in `filter_data()`) assume the
+  whole tissue is homogeneous, so they can flag legitimately low-RNA regions while
+  keeping poor-quality spots elsewhere. `STqc_spotsweeper()` wraps the SpotSweeper
+  method: each spot is compared with its own spatial neighbours, and is flagged
+  only when its library size (`'sum'`), number of detected genes (`'detected'`) or,
+  optionally, mitochondrial percentage (`'subsets_mito_percent'`) is an outlier
+  relative to that local neighbourhood. By default nothing is removed: logical
+  columns (`spotsweeper_<metric>` and a combined `spotsweeper_outlier`) are added to
+  `@spatial_meta` so the flagged spots can be inspected first, and `remove=TRUE`
+  then drops them from `@counts`, `@tr_counts` and `@spatial_meta` together. It
+  works on in-memory STlists (use `STlist_to_memory()` on a disk-backed one) and was
+  designed for spot-based platforms such as Visium; use a smaller `n_neighbors` for
+  single-cell platforms. If spots are removed after normalization, run
+  `transform_data()` again.
+
+* **`STintegrate_harmony()` and `get_embedding()` for batch integration across
+  samples.** `transform_data()` normalizes each sample separately, which does not
+  remove technical differences between samples (slides, runs, dates).
+  `STintegrate_harmony()` pools the log-normalized expression of the selected
+  samples over the genes they share, selects highly variable genes, computes a PCA
+  and runs Harmony on the PCs to align samples over one or more batch variables
+  (`vars_use`, default `'sample_id'`). It requires `transform_data()` to have been
+  run. The corrected coordinates (`<name>_1`, `<name>_2`, ...) and the uncorrected
+  PCs (`<name>_pca_1`, ...) are stored as columns of `@spatial_meta`, and
+  `get_embedding()` returns either set as a matrix with one row per spot. Harmony
+  changes PC coordinates only, not expression values, and other functions such as
+  `STclust()` do not use the corrected coordinates yet.
+
+  `SpotSweeper`, `SpatialExperiment`, `SummarizedExperiment`, `S4Vectors`,
+  `harmony` and `irlba` are optional (`Suggests`) dependencies, needed only for
+  these functions; a function stops with an installation message if one is
+  missing.
+
 * **An `STlist` can now be subset by sample, and has a length.** `x[i]` returns a
   new, valid `STlist` holding only the selected spatial arrays, and `length(x)`
   reports how many it holds. Previously neither worked: subsetting failed with
@@ -269,6 +303,12 @@
 * The basic functionality tutorial (`basic_functions_vignette`) now has a section on loading
   data from other platforms: Xenium (as a Seurat object), CosMx-SMI, and the generic
   counts-plus-coordinates format. The other tutorials link to it and to the STniche vignette.
+* The basic functionality tutorial also documents spatially-aware spot QC
+  (`STqc_spotsweeper()`) and batch integration (`STintegrate_harmony()`,
+  `get_embedding()`), including their arguments, where results are stored,
+  before/after diagnostic plots and when each is appropriate. Its installation
+  section now notes that `EBImage`, `GSVA` and `DelayedMatrixStats` come from
+  Bioconductor and lists the optional packages these functions use.
 
 ## Bug fixes
 
@@ -283,8 +323,8 @@
   gene at a time.
 
 * `load_images()` no longer drops samples whose image is not the first path
-  match. Two defects combined: sample-to-file matching used a vectorized `&`
-  where it needed a scalar `&&`, and the match was positional, so with more than
+  match. Two defects combined: sample-to-file matching used a vectorized `&` where
+  it needed a scalar `&&`, and the match was positional, so with more than
   one image directory or a sample whose name did not sort first the wrong file --
   or no file -- was attached. Matching is now by normalized sample name, across
   every supplied directory and both extensions (`.png`/`.jpg`/`.jpeg`), with a
@@ -365,7 +405,7 @@
   announced in 1.2.1 but never functioned: restricting to a domain subsets the
   spatial metadata rows, which leaves stray row names that
   `tibble::column_to_rownames()` rejects, so the call always failed with
-  ``​`.data` must be a data frame without row names.`` Every domain-restricted
+  `` `.data` must be a data frame without row names.`` Every domain-restricted
   call in 1.2.1 and 1.2.2 errored out. The unrestricted and `score_type='gsva'`
   paths were unaffected.
 * All 14 documented function examples now run. A doubled roxygen comment marker

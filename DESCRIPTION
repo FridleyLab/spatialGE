@@ -37,6 +37,7 @@ BugReports: https://github.com/FridleyLab/spatialGE/issues
 Encoding: UTF-8
 LazyData: true
 Roxygen: list(markdown = TRUE)
+biocViews:
 Imports: 
     arrow,
     BiocParallel,
@@ -95,7 +96,9 @@ Suggests:
     curl,
     geoR,
     ggpubr,
+    harmony,
     httr,
+    irlba,
     janitor,
     kableExtra,
     knitr,
@@ -104,9 +107,13 @@ Suggests:
     rmarkdown,
     rpart,
     rhdf5,
+    S4Vectors,
     scSpatialSIM,
     SeuratObject,
+    SpatialExperiment,
+    SpotSweeper,
     spatstat,
+    SummarizedExperiment,
     testthat (>= 3.0.0),
     tidyverse,
     waldo,
@@ -115,4 +122,4 @@ Suggests:
     R.utils
 VignetteBuilder: knitr
 Config/testthat/edition: 3
-Config/roxygen2/version: 8.1.1
+Config/roxygen2/version: 8.1.2

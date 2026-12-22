@@ -16,11 +16,17 @@ knitr::opts_chunk$set(
   fig.width=8, fig.height=5
 )
 options(rmarkdown.html_vignette.check_title=F)
+
+# Optional packages used in the sections on spot-level quality control (SpotSweeper)
+# and batch integration (Harmony). Those chunks are skipped if the packages are missing.
+has_sweeper <- requireNamespace("SpotSweeper", quietly=TRUE) &&
+  requireNamespace("SpatialExperiment", quietly=TRUE)
+has_harmony <- requireNamespace("harmony", quietly=TRUE)
 ```
 
 The package ***`spatialGE`*** provides a collection of tools for the visualization of gene expression from spatially-resolved transcriptomic experiments. The data input methods have been designed so that any data can be analyzed as long as it contains gene expression counts per spot or cell, and the spatial coordinates of those spots or cells. Specialized data input options are available to allow interoperability with workflows such as [*Space Ranger*](https://support.10xgenomics.com/spatial-gene-expression/software/pipelines/latest/what-is-space-ranger).
 
-This tutorial covers basic analysis possible within spatialGE. Tutorials explaining more advanced spatial analyses can be found in the documentation site of the [spatialGE GitHub repository](https://fridleylab.github.io/spatialGE/), including spatial differential expression (`STdiff`), gene set enrichment and gradients on CosMx-SMI data (`STenrich`, `STgradient`), and spatial niche detection (`STniche`; see `vignette("vignette_stniche", package = "spatialGE")`). Input formats other than Space Ranger folders (Xenium, CosMx-SMI, and the generic file format) are described in the section *Loading data from other platforms* below. A point-and-click, user-friendly interface is also available at https://spatialge.moffitt.org.
+This tutorial covers basic analysis possible within spatialGE: data input, spot-level quality control (including spatially-aware outlier detection), normalization, batch integration across samples, visualization, domain detection, and spatial heterogeneity. Tutorials explaining more advanced spatial analyses can be found in the documentation site of the [spatialGE GitHub repository](https://fridleylab.github.io/spatialGE/), including spatial differential expression (`STdiff`), gene set enrichment and gradients on CosMx-SMI data (`STenrich`, `STgradient`), and spatial niche detection (`STniche`; see `vignette("vignette_stniche", package = "spatialGE")`). Input formats other than Space Ranger folders (Xenium, CosMx-SMI, and the generic file format) are described in the section *Loading data from other platforms* below. A point-and-click, user-friendly interface is also available at https://spatialge.moffitt.org.
 
 ## Installation
 
@@ -37,6 +43,20 @@ A development version is available at GitHub and can be installed via `devtools`
 # }
 
 #devtools::install_github("fridleylab/spatialGE")
+```
+
+Some dependencies of `spatialGE` (for example `EBImage`, `GSVA` and `DelayedMatrixStats`) are hosted at Bioconductor rather than CRAN. If installation reports that they are not available, install them with `BiocManager`:
+
+```{r install_bioc}
+# if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+# BiocManager::install(c("DelayedMatrixStats", "EBImage", "GSVA"))
+```
+
+The spatially-aware quality control (`STqc_spotsweeper`) and batch integration (`STintegrate_harmony`) functions rely on additional packages that are optional and only needed if those functions are used:
+
+```{r install_optional}
+# BiocManager::install(c("SpotSweeper", "SpatialExperiment", "SummarizedExperiment", "S4Vectors"))
+# install.packages(c("harmony", "irlba"))
 ```
 
 To use `spatialGE`, load the package.
@@ -76,12 +96,12 @@ In this tutorial, data will be deposited in a temporary directory. The data is d
 lk='https://github.com/FridleyLab/spatialGE_Data/raw/refs/heads/main/tnbc_bassiouni.zip?download='
 ```
 
-The following code block creates a temporary directory:
+The following code block creates a sub-directory of the R temporary directory. Only this sub-directory is cleared, so that other files created in the temporary directory (for example, figures generated while building this document) are not deleted:
 
 ```{r temp_dir}
-visium_tmp = tempdir()
+visium_tmp = file.path(tempdir(), 'visium_data')
 unlink(visium_tmp, recursive=TRUE)
-dir.create(visium_tmp)
+dir.create(visium_tmp, recursive=TRUE)
 ```
 
 The data will be downloaded to the temporary directory. The data is compressed in a 
@@ -204,6 +224,73 @@ Because Xenium panels contain a few hundred genes, check that the genes in any g
 
 </details>
 
+## Spatially-aware spot quality control (*STqc_spotsweeper*)
+
+Fixed thresholds on library size or number of detected genes, like those used with `filter_data` above, treat the whole tissue as one homogeneous population. In spatially-resolved data this is a poor assumption: different tissue regions legitimately differ in how much RNA they contain, so a single global cutoff tends to flag spots from some regions (for example, areas of low cellularity) while keeping poor-quality spots in others.
+
+The function `STqc_spotsweeper` addresses this by wrapping the *SpotSweeper* method [@totty_2025]. Each spot is compared with its own spatial neighbors, and a spot is flagged as an outlier only when its library size (`sum`), number of detected genes (`detected`), or, optionally, mitochondrial percentage (`subsets_mito_percent`) is unusually low (or high) relative to that local neighborhood. The call is made sample by sample, using the raw counts and the spot coordinates stored in the STlist.
+
+Key arguments:
+
+| Argument | Meaning |
+|:--|:--|
+| `metrics` | QC metrics to evaluate: any of `'sum'`, `'detected'`, `'subsets_mito_percent'` |
+| `direction` | Which tail is flagged: `'lower'` (default), `'higher'`, or `'both'`; recycled across `metrics` |
+| `n_neighbors` | Number of spatial neighbors defining the local neighborhood (36 by default) |
+| `cutoff` | Number of median absolute deviations from the local median used to call an outlier (3 by default) |
+| `mito_pattern` | Regular expression identifying mitochondrial genes (`'^MT-'` by default); only used with `'subsets_mito_percent'` |
+| `remove` | If `FALSE` (default), spots are only flagged. If `TRUE`, flagged spots are removed from the STlist |
+
+By default the function does not discard any data. It adds logical columns to the spot-level metadata of each sample: one per metric (`spotsweeper_sum`, `spotsweeper_detected`, ...) and a combined `spotsweeper_outlier` column that is `TRUE` when any metric flags the spot. We first flag spots without removing them, so that the results can be reviewed:
+
+```{r spotsweeper_flag, eval=net_check && has_sweeper, message=FALSE}
+tnbc_flagged <- STqc_spotsweeper(tnbc,
+                                 metrics=c('sum', 'detected'),
+                                 n_neighbors=36)
+```
+
+The number of flagged spots per sample can be summarized from the spot metadata:
+
+```{r spotsweeper_table, eval=net_check && has_sweeper}
+qc_summary <- do.call(rbind, lapply(names(tnbc_flagged@spatial_meta), function(s){
+  m <- tnbc_flagged@spatial_meta[[s]]
+  data.frame(sample=s,
+             spots=nrow(m),
+             flagged=sum(m$spotsweeper_outlier %in% TRUE),
+             percent_flagged=round(100 * mean(m$spotsweeper_outlier %in% TRUE), 1))
+}))
+qc_summary
+```
+
+It is good practice to look at where the flagged spots are located before deciding to remove them. Isolated spots scattered across the tissue point to local technical problems, whereas a large contiguous flagged region is more likely a real tissue feature (for example, a necrotic or acellular area) than a quality problem, and removing it may not be appropriate.
+
+```{r spotsweeper_plot, fig.align='center', fig.width=5, fig.height=5, eval=net_check && has_sweeper}
+qc_df <- tnbc_flagged@spatial_meta[['sample_094c']]
+
+ggplot2::ggplot(qc_df, ggplot2::aes(x=xpos, y=ypos, color=spotsweeper_outlier)) +
+  ggplot2::geom_point(size=0.8) +
+  ggplot2::scale_color_manual(values=c('FALSE'='grey80', 'TRUE'='red3'), name='SpotSweeper\noutlier') +
+  ggplot2::scale_y_reverse() +
+  ggplot2::coord_fixed() +
+  ggplot2::theme_void()
+```
+
+Once the flagged spots look reasonable, they can be removed by repeating the call with `remove=TRUE`. Spots are removed from the raw counts, the transformed counts (if present), and the spatial metadata at the same time:
+
+```{r spotsweeper_remove, eval=net_check && has_sweeper, message=FALSE}
+tnbc <- STqc_spotsweeper(tnbc,
+                         metrics=c('sum', 'detected'),
+                         n_neighbors=36,
+                         remove=TRUE)
+```
+
+A few practical notes:
+
+- `SpotSweeper` was designed for spot-based platforms such as 10X Visium. For single-cell resolution platforms (CosMx-SMI, Xenium), use a smaller `n_neighbors` and interpret the results with caution.
+- The mitochondrial metric requires mitochondrial genes in the data. Probe-based panels often do not include them; in that case leave `'subsets_mito_percent'` out of `metrics`. If no gene matches `mito_pattern`, the function stops with an informative error.
+- A sample needs more spots than `n_neighbors`; lower `n_neighbors` for small samples.
+- The function works on STlists held in memory. For disk-backed STlists, load the data first with `STlist_to_memory()`.
+- If spots are removed after data have been transformed, run `transform_data` again so that normalization reflects the retained spots. In this tutorial the transformation is performed after quality control.
 
 ## Exploring variation between spatial arrays
 
@@ -234,6 +321,64 @@ tnbc <- transform_data(tnbc, method='log', cores=2)
 ```
 
 Users also can apply variance-stabilizing transformation (SCT; @hafemeister_2019), which is another method increasingly used in single-cell and spatial transcriptomics studies. See [here](https://fridleylab.github.io/spatialGE/reference/transform_data.html) for details.
+
+## Batch integration across samples (*STintegrate_harmony*)
+
+Normalization is applied to each sample separately, so it does not remove differences between samples that arise from the experiment itself, such as different slides, sequencing runs, or processing dates. When several samples are analyzed together, these technical differences can dominate the principal components and make spots cluster by sample instead of by tissue type.
+
+The function `STintegrate_harmony` reduces such differences with *Harmony* [@korsunsky_2019]. It pools the log-normalized expression of the selected samples (restricted to genes present in all of them), selects the most variable genes, computes a principal component analysis (PCA), and then runs Harmony on the PCs to align the samples along one or more batch variables. The function therefore requires normalized data: run `transform_data` first.
+
+Key arguments:
+
+| Argument | Meaning |
+|:--|:--|
+| `vars_use` | Batch variable(s) to integrate over. `'sample_id'` (default) treats each sample as its own batch |
+| `samples` | Samples to include (all by default; at least two are needed) |
+| `n_hvg` | Number of highly variable genes used for the PCA (2000 by default) |
+| `n_pcs` | Number of principal components (30 by default) |
+| `theta`, `lambda`, `sigma`, `max_iter` | Harmony parameters; the Harmony defaults are used when `NULL` |
+| `name` | Prefix for the stored embedding columns (`'harmony'` by default) |
+
+```{r harmony_chunk, eval=net_check && has_harmony, message=FALSE}
+tnbc <- STintegrate_harmony(tnbc,
+                            vars_use='sample_id',
+                            n_hvg=2000,
+                            n_pcs=30,
+                            name='harmony')
+```
+
+The results are stored in the spatial metadata of each sample as columns, so no new object is needed. The corrected coordinates are stored as `harmony_1`, `harmony_2`, ..., and the uncorrected PCs that Harmony started from as `harmony_pca_1`, `harmony_pca_2`, ... The helper `get_embedding` collects either set into a matrix with one row per spot (row names are `sample::spot`):
+
+```{r harmony_embedding, eval=net_check && has_harmony}
+pcs_before <- get_embedding(tnbc, 'harmony_pca')
+pcs_after <- get_embedding(tnbc, 'harmony')
+dim(pcs_after)
+```
+
+To check the effect of the correction, plot the first two PCs before and after Harmony, colored by sample. If integration worked, samples that were separated before correction should overlap afterwards:
+
+```{r harmony_plot, fig.align='center', fig.width=9, fig.height=4, eval=net_check && has_harmony}
+emb_df <- rbind(
+  data.frame(sample=sub('::.*$', '', rownames(pcs_before)),
+             PC1=pcs_before[, 1], PC2=pcs_before[, 2], embedding='Before Harmony'),
+  data.frame(sample=sub('::.*$', '', rownames(pcs_after)),
+             PC1=pcs_after[, 1], PC2=pcs_after[, 2], embedding='After Harmony')
+)
+emb_df$embedding <- factor(emb_df$embedding, levels=c('Before Harmony', 'After Harmony'))
+
+ggplot2::ggplot(emb_df, ggplot2::aes(x=PC1, y=PC2, color=sample)) +
+  ggplot2::geom_point(size=0.4, alpha=0.6) +
+  ggplot2::facet_wrap(~embedding, scales='free') +
+  ggplot2::theme_bw()
+```
+
+Some points to keep in mind when using batch integration:
+
+- Choose `vars_use` carefully. Integrating over `'sample_id'` removes *all* differences between samples, including real biological differences. In this data set there are two slices per patient, so correcting for each sample also removes some patient-specific biology. It is shown here only to illustrate the procedure; in practice use the variable that represents the technical batch (for example a slide or sequencing run identifier) when one is available.
+- Harmony changes the PC coordinates, not the expression values. Gene-level results, such as those of `STplot` or `STdiff`, are not altered.
+- The corrected coordinates are stored, but other spatialGE functions (for example `STclust`) do not use them yet; they are available for custom analyses such as clustering or UMAP on the corrected PCs.
+- Differences in the number of samples, spots, and genes among samples affect the PCA. Review the PC plots before and after integration instead of assuming that the correction was appropriate.
+- Selecting highly variable genes and computing PCA on the pooled data can be memory-intensive for large studies; reduce `n_hvg` or the number of samples if needed.
 
 ## Visualization of gene expression from spatially-resolved transcriptomics data
 
