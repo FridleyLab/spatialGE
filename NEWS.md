@@ -1,3 +1,5 @@
+# spatialGE 2.1.0
+
 # spatialGE 2.0.0
 
 ## Behavior changes
