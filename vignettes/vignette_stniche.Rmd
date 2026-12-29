@@ -17,7 +17,7 @@ params:
   run_visium: true
   run_cosmx:  true
 
-  # ---- Data locations (empty = download to a temporary folder) ----
+  # ---- Data locations (empty = download once to ~/stniche_data) ----
   visium_root: ""
   cosmx_root:  ""
   cosmx_fov:   "all"          # "all" = every tumour FOV with a known IO status
@@ -51,6 +51,40 @@ params:
   representative_visium: [ffpe_c_20, frozen_a_15]
   representative_cosmx:  [RCC3_fov7, RCC4_fov2]
 ---
+
+```{r install-deps, include=FALSE}
+# Install anything missing, so that rendering this file is the only step
+user_lib <- Sys.getenv("R_LIBS_USER")
+if (nzchar(user_lib)) {
+  dir.create(user_lib, recursive = TRUE, showWarnings = FALSE)
+  .libPaths(c(user_lib, .libPaths()))
+}
+options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = 3600)
+
+missing_pkgs <- function(p) p[!vapply(p, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs("BiocManager"))) install.packages("BiocManager")
+options(repos = BiocManager::repositories())
+
+deps <- c("remotes", "dplyr", "tibble", "tidyr", "ggplot2", "readr", "readxl",
+          "stringr", "rlang", "knitr", "rmarkdown", "patchwork", "gridExtra",
+          "circlize", "mclust", "Seurat", "spatstat.geom", "spatstat.explore",
+          "BiocParallel", "ComplexHeatmap", "DelayedArray", "DelayedMatrixStats",
+          "EBImage", "GSVA")
+if (length(missing_pkgs(deps)))
+  BiocManager::install(missing_pkgs(deps), update = FALSE, ask = FALSE)
+# An older spatialGE may be installed without STniche, so check for the function too
+has_stniche <- function()
+  !length(missing_pkgs("spatialGE")) && "STniche" %in% getNamespaceExports("spatialGE")
+if (!has_stniche()) {
+  if ("spatialGE" %in% loadedNamespaces()) unloadNamespace("spatialGE")
+  remotes::install_github("FridleyLab/spatialGE", ref = "main",
+                          upgrade = "never", force = TRUE)
+  if (!has_stniche()) stop("The installed spatialGE still has no STniche function.")
+}
+
+still <- missing_pkgs(c(deps, "spatialGE"))
+if (length(still)) stop("Could not install: ", paste(still, collapse = ", "))
+```
 
 ```{r setup, include=FALSE}
 suppressPackageStartupMessages({
@@ -129,22 +163,32 @@ show the main steps only: **download**, **build one `STlist` per sample**, and *
   if (is.null(a) || length(a) == 0L || identical(a, "")) b else a
 }
 
+# TRUE if the file is complete enough to use (.xlsx must open as a zip archive)
+valid_file <- function(path, min_bytes) {
+  if (!file.exists(path) || file.size(path) < min_bytes) return(FALSE)
+  if (!grepl("\\.xlsx$", path)) return(TRUE)
+  tryCatch(nrow(utils::unzip(path, list = TRUE)) > 0,
+           error = function(e) FALSE, warning = function(w) FALSE)
+}
+
 ensure_download <- function(url, dest, min_bytes = 1e6, retries = 2L,
                             referer = NULL, user_agent = NULL) {
   dir.create(dirname(dest), recursive = TRUE, showWarnings = FALSE)
-  if (file.exists(dest) && file.size(dest) >= min_bytes) {
+  if (valid_file(dest, min_bytes)) {
     cat("  [SKIP] ", basename(dest), " (",
         round(file.size(dest) / 1024^2, 1), " MB)\n", sep = "")
     return(invisible(TRUE))
   }
   if (file.exists(dest)) file.remove(dest)
+  old <- options(timeout = max(3600, getOption("timeout")))
+  on.exit(options(old), add = TRUE)
   ua <- user_agent %||% "R-spatialGE"
   for (i in seq_len(retries)) {
     cat("  [DOWNLOAD try ", i, "] ", basename(dest), " ...\n", sep = "")
     ok <- FALSE
     if (nzchar(Sys.which("curl"))) {
       extra <- paste0(
-        "-L -sS -C - ",
+        "-f -L -sS -C - ",
         if (!is.null(referer)) sprintf("-e '%s' ", referer) else "",
         sprintf("-A '%s' ", ua))
       ok <- tryCatch({
@@ -158,9 +202,11 @@ ensure_download <- function(url, dest, min_bytes = 1e6, retries = 2L,
         TRUE
       }, error = function(e) FALSE, warning = function(w) FALSE)
     }
-    if (ok && file.exists(dest) && file.size(dest) >= min_bytes) {
+    if (ok && valid_file(dest, min_bytes)) {
       return(invisible(TRUE))
     }
+    # a bad spreadsheet must not be resumed or reused
+    if (grepl("\\.xlsx$", dest)) unlink(dest)
   }
   stop("Failed to download: ", url, " -> ", dest)
 }
@@ -266,10 +312,21 @@ download_cosmx <- function(root, seu_url, clin_url, referer) {
     cat("\n=== CosMx: auto-download seurat_object.Rds from Zenodo ===\n")
     ensure_download(seu_url, seu_path, min_bytes = 500e6)
   }
-  if (!file.exists(clin_path) || file.size(clin_path) < 1000) {
+  if (!valid_file(clin_path, 1000)) {
     cat("\n=== CosMx: auto-download clinical xlsx from Springer ===\n")
-    ensure_download(clin_url, clin_path, min_bytes = 1000,
-                    referer = referer, user_agent = "Mozilla/5.0")
+    tryCatch(
+      ensure_download(clin_url, clin_path, min_bytes = 1000,
+                      referer = referer, user_agent = "Mozilla/5.0"),
+      error = function(e) {
+        cat("  Springer failed; trying Europe PMC ...\n")
+        zip_path <- file.path(root, "europepmc_supplement.zip")
+        ensure_download(
+          "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11622564/supplementaryFiles",
+          zip_path, min_bytes = 1e6)
+        utils::unzip(zip_path, files = basename(clin_path), exdir = root)
+        if (!valid_file(clin_path, 1000))
+          stop("Europe PMC archive did not contain a usable ", basename(clin_path))
+      })
   }
   inputs <- c(clinical_xlsx = clin_path, seurat_rds = seu_path)
   miss <- names(inputs)[!file.exists(inputs)]
@@ -406,17 +463,17 @@ build_cosmx_fov <- function(fov_name, prep) {
 # Data sources (downloaded automatically on first use)
 GEO_VISIUM_URL        <- "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE175nnn/GSE175540/suppl/GSE175540_RAW.tar"
 ZENODO_COSMX_URL      <- "https://zenodo.org/records/12730227/files/seurat_object.Rds?download=1"
-SPRINGER_CLINICAL_URL <- "https://static-content.springer.com/esm/art%3A10.1186%2Fs13059-024-03435-z/MediaObjects/13059_2024_3435_MOESM2_ESM.xlsx"
+SPRINGER_CLINICAL_URL <- "https://pmc-oa-opendata.s3.amazonaws.com/PMC11622564.1/13059_2024_3435_MOESM2_ESM.xlsx"
 SPRINGER_REFERER      <- "https://genomebiology.biomedcentral.com/articles/10.1186/s13059-024-03435-z"
 
 # Local folders (YAML params override; empty = temporary folder)
-data_root   <- file.path(tempdir(), "spatial_data")
+data_root   <- path.expand("~/stniche_data")   # permanent, reused between runs
 visium_root <- if (nzchar(params$visium_root)) path.expand(params$visium_root) else
   file.path(data_root, "Visium", "GSE175540")
 cosmx_root  <- if (nzchar(params$cosmx_root)) path.expand(params$cosmx_root) else
   file.path(data_root, "CosMx", "CosMx_ccRCC")
 out_root    <- if (nzchar(params$out_root)) path.expand(params$out_root) else
-  file.path(tempdir(), "spatialGE_outputs")
+  file.path(data_root, "outputs")
 
 run_visium <- isTRUE(params$run_visium)
 run_cosmx  <- isTRUE(params$run_cosmx)
@@ -1238,3 +1295,4 @@ plot_stniche(st, type = "clusters", reverse_y = TRUE)
 ```{r session, echo=TRUE}
 sessionInfo()
 ```
+0

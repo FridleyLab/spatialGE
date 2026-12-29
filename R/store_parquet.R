@@ -66,8 +66,9 @@ new_sge_manifest = function(sample, store_id, path, generation, genes, cells,
 
 is_sge_manifest = function(x) inherits(x, 'sge_manifest')
 
-#' @keywords internal
+#' @method print sge_manifest
 #' @export
+#' @noRd
 print.sge_manifest = function(x, ...){
   cat(sprintf('<sge_manifest> %s: %d genes x %d cells, %.0f nonzero, gen %d\n',
               x$sample, x$n_genes, x$n_cells, x$nnz, x$generation))

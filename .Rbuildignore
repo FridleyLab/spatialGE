@@ -20,3 +20,7 @@
 ^cran-comments\.md$
 ^Rplots\.pdf$
 ^_pkgdown\.yml$
+^vignettes/vignette_stniche\.Rmd$
+^vignettes/vignette_stniche_files$
+^vignettes/vignette_stniche\.html$
+^vignettes/vignette_stniche\.html\.asis$
